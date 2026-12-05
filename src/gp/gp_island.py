@@ -4,25 +4,26 @@
 gp_island.py - Algoritmo Genetico a Isole per Formule LTLf Ortogonali
 ===============================================================================
 
-Questo script implementa un'architettura a Isole (Island Model / Coarse-Grained
-Parallelism) per evolvere formule LTLf massimamente ortogonali tra loro.
+In questo script implemento un'architettura a Isole (Island Model / Coarse-Grained
+Parallelism) per evolvere fino a 50k formule LTLf massimamente ortogonali tra loro.
 
-Perché questa architettura?
----------------------------
+Perché ho scelto questa architettura al posto di gp_ltlf.py singolo?
+-------------------------------------------------------------------
 1. Parallelismo reale su HPC:
-   Invece di usare un solo thread su 8 core, creiamo 8 popolazioni indipendenti
-   ("isole"), ognuna mappata su un processo CPU separato.
+   Invece di evolvere una sola popolazione su 1 core, faccio girare 8 popolazioni
+   indipendenti ("isole"), ciascuna su un processo CPU dedicato, condividendo
+   l'archivio globale in SharedMemory senza copie IPC ad ogni epoca.
 2. Superamento della saturazione dello spazio (Speciation):
-   Le 8 isole sono organizzate in 4 nicchie semantiche distinte (Safety,
-   Liveness, Step Dynamics, Rare Triggers). Ognuna esplora una regione diversa
-   dello spazio temporale, ritardando ed evitando il collasso della diversità.
+   Organizzo le 8 isole in 4 nicchie semantiche distinte (Safety, Liveness,
+   Step Dynamics, Rare Triggers). Ognuna esplora una regione diversa dello spazio
+   temporale, evitando che tutte le formule convergano sugli stessi pattern.
 3. Topologia ad Anello Bipartito:
-   - Scambio intra-nicchia frequente (tra isole gemelle per affinare la nicchia).
+   - Scambio intra-nicchia frequente (tra isole gemelle per raffinare la nicchia).
    - Scambio inter-nicchia periodico (anello globale per favorire formule composite,
-     es. combinare pattern Safety 'G' con Liveness 'F' per generare Response patterns).
+     es. combinare pattern Safety 'G' con Liveness 'F' per ottenere pattern Response).
 
 Uso tipico:
-  python gp/gp_island.py --n-formulas 5000 --max-len 100 --output-dir data_gp_island
+  python src/gp/gp_island.py --n-formulas 5000 --max-len 100 --output-dir data/data_gp_island
 """
 
 import argparse
@@ -37,7 +38,7 @@ from collections import Counter
 from multiprocessing import shared_memory
 from pathlib import Path
 
-# Assicura che la root del repository, src e gp/ siano sempre nel PYTHONPATH
+# Assicuro che la root del repository, src/ e gp/ siano sempre nel PYTHONPATH
 GP_DIR = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.dirname(GP_DIR)
 BASE_DIR = os.path.dirname(SRC_DIR)
@@ -48,7 +49,7 @@ for p in [BASE_DIR, SRC_DIR, GP_DIR]:
 import numpy as np
 from deap import base, creator, gp, tools
 
-# Importiamo le funzioni di utilità già collaudate in gp_ltlf
+# Riuso il valutatore vettorizzato e il generatore dataset già collaudati in gp_ltlf
 from gp_ltlf import (
     AP,
     MAX_LEN,
@@ -67,10 +68,15 @@ from gp_ltlf import (
 # 0. Normalizzazione e Similarità Vettorizzata BLAS (float32)
 # -----------------------------------------------------------------------------
 def normalize_signature(sig):
-    """Converte una firma booleana in float32 centrato (media 0) a norma L2 unitaria.
+    """Converto una firma booleana in vettore float32 centrato a media 0 e norma L2 unitaria.
 
-    In presenza di vettori degeneri costanti (tutti True o tutti False, norma == 0),
-    restituisce un vettore nullo in float32.
+    Uso questo trucco algebrico perché la correlazione phi di due vettori booleani
+    coincide esattamente con il prodotto scalare dei corrispondenti vettori centrati
+    e normalizzati L2: in questo modo posso confrontare un candidato contro tutto
+    l'archivio tramite una singola moltiplicazione matrice-vettore BLAS.
+
+    Se la firma è degenere (tutti True o tutti False, norma ~ 0), restituisco un
+    vettore nullo in float32 che verrà marcato subito come non valido.
     """
     v = np.asarray(sig, dtype=np.float32)
     v = v - v.mean()
@@ -81,11 +87,12 @@ def normalize_signature(sig):
 
 
 def fast_similarity(sig_norm, archive_norm, count=None):
-    """Calcola la massima correlazione assoluta |phi| tramite prodotto matriciale BLAS.
+    """Calcolo la massima correlazione assoluta |phi| tramite prodotto matriciale BLAS.
 
-    Restituisce 0.0 se l'archivio è vuoto (count == 0).
-    Se sig_norm è il vettore nullo (formula costante/degenere), restituisce 1.0
-    per evitare che vettori costanti ottengano prodotto scalare nullo.
+    Restituisco 0.0 se l'archivio è ancora vuoto (count == 0).
+    Se sig_norm è il vettore nullo (formula costante/degenere), forzo 1.0 invece di 0.0:
+    altrimenti un vettore di zeri avrebbe prodotto scalare nullo e sembrerebbe
+    falsamente ortogonale a tutto l'archivio!
     """
     n = archive_norm.shape[0] if count is None else count
     if n <= 0:
@@ -94,12 +101,15 @@ def fast_similarity(sig_norm, archive_norm, count=None):
         return 1.0
     return float(np.abs(archive_norm[:n] @ sig_norm).max())
 
+
 # -----------------------------------------------------------------------------
 # 1. Definizione delle Nicchie Semantiche
 # -----------------------------------------------------------------------------
-# Ogni coppia di isole ha una "personalità" logica diversa, definita da:
-# - sat_lo / sat_hi: range accettabile di soddisfacibilità sulle tracce.
-# - favored_ops: operatori che ricevono un bonus di fitness nell'isola.
+# Assegno a ogni coppia gemella di isole una "personalità" logica distinta:
+# - sat_lo / sat_hi: fascia di soddisfacibilità accettabile sul pool di tracce.
+# - favored: operatori che ricevono un piccolo bonus di fitness su quell'isola.
+# Nota: le isole 6-7 ("Rare") esplorano formule molto selettive (sat 10%-35%),
+# complementari alle formule più bilanciate delle altre nicchie.
 NICHES = {
     0: {"name": "Safety-A",   "type": "safety",   "sat_lo": 0.25, "sat_hi": 0.85, "favored": ["G", "IMPL", "AND"]},
     1: {"name": "Safety-B",   "type": "safety",   "sat_lo": 0.25, "sat_hi": 0.85, "favored": ["G", "IMPL", "AND"]},
@@ -116,11 +126,11 @@ NICHES = {
 # 2. Configurazione DEAP Globale
 # -----------------------------------------------------------------------------
 def build_shared_pset():
-    """Grammatica completa LTLf condivisa da tutte le isole.
-    
-    Avere una grammatica condivisa garantisce che un individuo nato sull'isola
-    Safety possa migrare sull'isola Liveness ed essere accoppiato via crossover
-    senza errori di tipo.
+    """Costruisco una grammatica LTLf unica condivisa da tutte le isole.
+
+    Usando lo stesso PrimitiveSet ovunque garantisco che un individuo migrato
+    dall'isola Safety all'isola Liveness possa incrociarsi via crossover senza
+    incompatibilità di tipo. Le lambda servono solo come segnaposto per DEAP.
     """
     pset = gp.PrimitiveSet("LTLF", 0)
     pset.addPrimitive(lambda a: a, 1, name="NOT")
@@ -136,7 +146,8 @@ def build_shared_pset():
     return pset
 
 
-# Inizializziamo i tipi DEAP una sola volta a livello di modulo
+# Inizializzo i tipi DEAP una sola volta a livello di modulo per evitare warning
+# di ridefinizione quando vengono importati o usati nei worker.
 if not hasattr(creator, "FitnessMax"):
     creator.create("FitnessMax", base.Fitness, weights=(1.0,))
 if not hasattr(creator, "Individual"):
@@ -147,16 +158,17 @@ if not hasattr(creator, "Individual"):
 # 3. Valutatore Locale dell'Isola (Fitness Specialistica)
 # -----------------------------------------------------------------------------
 class IslandEvaluator:
-    """Valuta gli individui su una specifica isola, combinando:
-    1. Ortogonalità rispetto all'archivio globale (massimizzare distanza via BLAS).
-    2. Range di soddisfacibilità proprio della nicchia.
-    3. Premialità per gli operatori caratteristici dell'isola.
-    4. Parsimonia sulla dimensione dell'albero per prevenire il bloat.
+    """Valutatore locale di una singola isola, che combina quattro segnali:
+    1. Ortogonalità rispetto all'archivio globale letto in SharedMemory (via BLAS).
+    2. Rispetto del range di soddisfacibilità tipico della nicchia.
+    3. Piccolo bonus se compaiono gli operatori caratteristici della nicchia.
+    4. Penalità sulla dimensione dell'albero per contenere il bloat.
     """
+
     def __init__(self, vals, valid, archive_view, archive_count, niche_cfg, size_penalty=0.003):
         self.vals = vals
         self.valid = valid
-        self.archive_view = archive_view  # vista float32 (K, T) in SharedMemory
+        self.archive_view = archive_view  # vista zero-copy float32 (K, T) in SharedMemory
         self.archive_count = archive_count
         self.cfg = niche_cfg
         self.size_penalty = size_penalty
@@ -166,7 +178,8 @@ class IslandEvaluator:
         nested = to_nested(ind)
         s = to_spot_str(nested)
         if s not in self.cache:
-            # Protezione memoria: la cache locale dell'isola non supera mai 10.000 formule
+            # Limito la cache locale dell'isola a 10.000 formule per mantenere bassa
+            # l'impronta RAM moltiplicata sugli 8 processi worker
             if len(self.cache) >= 10000:
                 self.cache.clear()
             sig = signature(nested, self.vals, self.valid)
@@ -179,14 +192,16 @@ class IslandEvaluator:
     def __call__(self, ind):
         _, _, rate, sig_norm = self.sig_of(ind)
 
-        # Penalità di soddisfacibilità specifica della nicchia
+        # Penalità di soddisfacibilità specifica della nicchia (peso 3.5 per forzare
+        # la popolazione nella fascia di densità voluta)
         pen = 0.0
         if rate < self.cfg["sat_lo"]:
             pen += (self.cfg["sat_lo"] - rate) * 3.5
         if rate > self.cfg["sat_hi"]:
             pen += (rate - self.cfg["sat_hi"]) * 3.5
 
-        # Bonus di nicchia: incoraggia la comparsa degli operatori target dell'isola
+        # Bonus di nicchia: spingo l'isola a usare gli operatori della propria specializzazione;
+        # controllo direttamente str(ind) per evitare una visita extra dell'AST
         bonus = 0.0
         tree_str = str(ind)
         for op in self.cfg["favored"]:
@@ -195,12 +210,13 @@ class IslandEvaluator:
 
         # Penalità di similarità rispetto all'archivio globale (float32 BLAS)
         if not np.any(sig_norm):
-            # Caso degenere (vettore costante tutti True o tutti False)
+            # Caso degenere (vettore costante tutti True o tutti False): lo penalizzo al massimo
             sim = 1.0
         else:
             sim = fast_similarity(sig_norm, self.archive_view, self.archive_count)
 
-        # Fitness totale: vogliamo minimizzare similarità, penalità e dimensione
+        # Fitness totale: massimizzo ortogonalità (-sim) e bonus di nicchia,
+        # minimizzando penalità di saturazione e lunghezza dell'albero
         fitness = -sim - pen + bonus - (self.size_penalty * len(ind))
         return (fitness,)
 
@@ -210,11 +226,11 @@ class IslandEvaluator:
 # -----------------------------------------------------------------------------
 def run_island_epoch(island_id, serialized_pop, shm_name, archive_shape, archive_count,
                      vals, valid, n_gen, pop_size, max_height, seed):
-    """Esegue un'epoca di evoluzione su una singola isola (core CPU).
+    """Eseguo un'epoca di evoluzione su una singola isola (processo worker separato).
 
-    Aggancia in sola lettura il blocco SharedMemory dell'archivio globale (zero copie IPC),
-    svolge n_gen generazioni, estrae i candidati migliori per l'archivio globale,
-    ordina la popolazione per fitness decrescente e la serializza per la migrazione.
+    Mi aggancio in sola lettura al blocco SharedMemory dell'archivio globale (zero
+    copie IPC), svolgo n_gen generazioni locali, estraggo i migliori candidati
+    per l'archivio e serializzo la popolazione ordinata come stringhe DEAP.
     """
     random.seed(seed)
 
@@ -228,6 +244,7 @@ def run_island_epoch(island_id, serialized_pop, shm_name, archive_shape, archive
     tb = None
 
     try:
+        # Mappo solo la porzione già popolata [0:archive_count] in sola lettura
         full_archive = np.ndarray(archive_shape, dtype=np.float32, buffer=shm.buf)
         full_archive.setflags(write=False)
         archive_view = full_archive[:archive_count]
@@ -241,30 +258,29 @@ def run_island_epoch(island_id, serialized_pop, shm_name, archive_shape, archive
         tb.register("expr_mut", gp.genFull, min_=0, max_=2)
         tb.register("mutate", gp.mutUniform, expr=tb.expr_mut, pset=pset)
 
-        # Limite di altezza per evitare alberi spropositati
+        # Limite di altezza per evitare alberi spropositati su orizzonti temporali lunghi
         for op_name in ("mate", "mutate"):
             tb.decorate(op_name, gp.staticLimit(key=lambda ind: ind.height, max_value=max_height))
 
         evaluator = IslandEvaluator(vals, valid, archive_view, archive_count, niche_cfg)
         tb.register("evaluate", evaluator)
 
-        # Ricostruiamo o inizializziamo la popolazione
+        # Ricostruisco la popolazione dalle stringhe passate dal Master: passo stringhe
+        # invece di oggetti PrimitiveTree perché sono molto più snelle e sicure da picklare tra processi
         if serialized_pop:
             pop = []
             for s in serialized_pop:
                 try:
-                    # Ricrea l'albero DEAP dalla stringa serializzata
                     ind = creator.Individual.from_string(s, pset)
                 except Exception:
                     ind = tb.individual()
                 pop.append(ind)
-            # Se mancano individui, riempiamo fino a pop_size
             while len(pop) < pop_size:
                 pop.append(tb.individual())
         else:
             pop = tb.population(n=pop_size)
 
-        # Valutiamo gli individui iniziali privi di fitness valida
+        # Valuto solo gli individui iniziali/migrati che non hanno ancora una fitness valida
         for ind in pop:
             if not ind.fitness.valid:
                 ind.fitness.values = tb.evaluate(ind)
@@ -285,31 +301,33 @@ def run_island_epoch(island_id, serialized_pop, shm_name, archive_shape, archive
                 if not ind.fitness.valid:
                     ind.fitness.values = tb.evaluate(ind)
 
-            # Elitismo locale: i 3 migliori sopravvivono direttamente
+            # Elitismo locale: salvo i 3 migliori individui della generazione precedente
             pop = tools.selBest(pop, 3) + offspring[:-3]
 
-        # Ordiniamo l'intera popolazione per fitness decrescente:
-        # garantisce che apply_migration rimpiazzi effettivamente i peggiori in coda
+        # Ordino tutta la popolazione per fitness decrescente prima di restituirla:
+        # così apply_migration() nel Master può prendere i migliori in testa [:rate]
+        # e rimpiazzare sempre i peggiori in coda [:-rate]
         pop = tools.selBest(pop, len(pop))
 
-        # Estraiamo i candidati dell'isola: individui validi per l'archivio globale
+        # Estraggo fino a 15 candidati distinti dai top dell'isola da proporre al Master
         candidates = []
         seen_local = set()
         for ind in pop[:min(len(pop), 15)]:
             s, nested, rate, sig_norm = evaluator.sig_of(ind)
             if s in seen_local:
                 continue
-            # Solo formule non banali (né sempre vere né sempre false)
+            # Filtro preliminare: scarto formule quasi banali o costanti prima ancora del harvesting
             if 0.05 <= rate <= 0.95 and np.any(sig_norm):
                 candidates.append((s, len(ind), nested, sig_norm))
                 seen_local.add(s)
 
-        # Serializziamo la popolazione finale ordinata per la restituzione al Master
+        # Serializzo la popolazione ordinata come stringhe per il ritorno al Master
         final_pop_strings = [str(ind) for ind in pop]
 
         return island_id, final_pop_strings, candidates
     finally:
-        # Rilascia esplicitamente tutti i puntatori esportati al buffer prima di chiudere shm
+        # Rilascio esplicitamente ogni vista/puntatore al buffer prima di chiudere shm,
+        # altrimenti Python solleva BufferError ("cannot close exported pointers exist")
         if evaluator is not None:
             evaluator.archive_view = None
         del tb, evaluator, archive_view, full_archive
@@ -320,12 +338,15 @@ def run_island_epoch(island_id, serialized_pop, shm_name, archive_shape, archive
 # 5. Topologia e Migrazione
 # -----------------------------------------------------------------------------
 def apply_migration(populations, epoch, intra_rate=2, inter_rate=1):
-    """Applica la migrazione ad anello bipartito tra le popolazioni delle isole.
-    
+    """Applico la migrazione ad anello bipartito tra le popolazioni delle isole.
+
     1. Scambio Intra-Nicchia (ogni epoca):
-       Le isole gemelle (0<->1, 2<->3, 4<->5, 6<->7) si scambiano i top individui.
+       Le isole gemelle (0<->1, 2<->3, 4<->5, 6<->7) si scambiano i 2 top individui
+       per accelerare il raffinamento nella stessa regione semantica.
     2. Scambio Inter-Nicchia (ogni 2 epoche):
-       Ponte tra nicchie ad anello: 1 -> 2, 3 -> 4, 5 -> 6, 7 -> 0.
+       Ponte ad anello 1 -> 2, 3 -> 4, 5 -> 6, 7 -> 0 con 1 solo migrante, così le
+       isole restano abbastanza isolate da mantenere la specializzazione ma possono
+       combinare mattoni di nicchie diverse (es. Safety + Liveness).
     """
     n_islands = len(populations)
 
@@ -333,11 +354,11 @@ def apply_migration(populations, epoch, intra_rate=2, inter_rate=1):
     for i in range(0, n_islands, 2):
         j = i + 1
         if j < n_islands and populations[i] and populations[j]:
-            # I top individui della prima vanno in coda alla seconda (e viceversa)
+            # Sfrutto il fatto che populations[k] è già ordinata per fitness decrescente
             migrants_i = populations[i][:intra_rate]
             migrants_j = populations[j][:intra_rate]
 
-            # Rimpiazzo sui peggiori (in fondo alla lista)
+            # Rimpiazzo i peggiori in coda alla popolazione ricevente
             populations[i] = populations[i][:-intra_rate] + migrants_j
             populations[j] = populations[j][:-intra_rate] + migrants_i
 
@@ -353,14 +374,13 @@ def apply_migration(populations, epoch, intra_rate=2, inter_rate=1):
 
 
 def get_executor(n_workers):
-    """Restituisce un ProcessPoolExecutor per vero parallelismo multi-core su HPC.
-    
-    Se l'ambiente locale ha restrizioni sui semafori POSIX (es. container o sandbox),
-    effettua un fallback automatico su ThreadPoolExecutor per consentire il debug locale.
+    """Creo un ProcessPoolExecutor per vero parallelismo multi-core su HPC.
+
+    Se l'ambiente locale (es. container o sandbox ristretti) blocca i semafori POSIX,
+    ripiego automaticamente su ThreadPoolExecutor per non bloccare il debug locale.
     """
     try:
         ex = concurrent.futures.ProcessPoolExecutor(max_workers=n_workers)
-        # Test di inizializzazione
         return ex, "process (multi-core reale)"
     except Exception:
         return concurrent.futures.ThreadPoolExecutor(max_workers=n_workers), "thread (fallback locale)"
@@ -405,9 +425,10 @@ def main():
                         help="Cartella di destinazione dei dataset e delle formule (default: data/data_gp_island)")
     args = parser.parse_args()
 
-    # Inizializzazione pool di tracce di riferimento (Pool A condiviso con le isole)
+    # Uso due pool indipendenti:
+    # - Pool A (condiviso con le isole) guida la selezione evolutiva
+    # - Pool B (hold-out visto solo dal Master) evita overfitting semantico su Pool A
     rng = np.random.default_rng(args.seed)
-    # Pool B indipendente hold-out (visto solo dal Master in fase di Harvesting)
     rng_val = np.random.default_rng(args.seed + 99999)
 
     print("=" * 75)
@@ -426,7 +447,8 @@ def main():
     vals, valid = make_trace_pool(args.pool_size, rng, min_len=args.min_len, max_len=args.max_len)
     vals_val, valid_val = make_trace_pool(args.val_pool_size, rng_val, min_len=args.min_len, max_len=args.max_len)
 
-    # Strutture dati del Master
+    # Pre-alloco entrambi gli archivi alla dimensione finale (n_formulas) invece di usare
+    # np.vstack incrementale, evitando riallocazioni O(K^2) e fissando l'indirizzo della SharedMemory
     archive_shape = (args.n_formulas, args.pool_size)
     nbytes_a = args.n_formulas * args.pool_size * np.dtype(np.float32).itemsize
     archive_b = np.zeros((args.n_formulas, args.val_pool_size), dtype=np.float32)
@@ -445,12 +467,13 @@ def main():
     shm = None
     archive_a = None
     try:
-        # Pre-allocazione unica in SharedMemory per Pool A (zero copie IPC)
+        # Creo il blocco SharedMemory per Pool A così tutti i worker lo leggono a zero copie
         shm = shared_memory.SharedMemory(create=True, size=nbytes_a)
         archive_a = np.ndarray(archive_shape, dtype=np.float32, buffer=shm.buf)
         archive_a.fill(0.0)
 
-        # Ripresa opzionale da checkpoint precedente
+        # Se riprendo un job HPC interrotto (--resume), ricarico formulas.json e ricostruisco
+        # le firme su entrambi i pool A e B prima di ripartire con le epoche
         if args.resume and os.path.exists(checkpoint_file):
             print(f"📥 Ripresa attiva: caricamento archivio precedente da {checkpoint_file}...", flush=True)
             try:
@@ -486,7 +509,7 @@ def main():
 
                 t_epoch_start = time.perf_counter()
 
-                # Lanciamo tutte le isole in parallelo passando solo i metadati SharedMemory
+                # Lancio tutte le isole in parallelo passando solo nome shm e contatore corrente
                 futures = []
                 for island_id in range(args.n_islands):
                     f = executor.submit(
@@ -505,7 +528,7 @@ def main():
                     )
                     futures.append(f)
 
-                # Raccogliamo i risultati al termine dell'epoca
+                # Raccogliamo le popolazioni aggiornate e i candidati mano a mano che terminano
                 epoch_candidates = []
                 for f in concurrent.futures.as_completed(futures):
                     island_id, new_pop, candidates = f.result()
@@ -518,7 +541,8 @@ def main():
                 newly_added = 0
                 rej_a = 0
                 rej_b = 0
-                # Ordiniamo i candidati per dimensione (preferenza per formule compatte)
+                # Ordino i candidati per dimensione crescente: a parità di epoca preferisco
+                # inserire in archivio formule sintatticamente più compatte
                 epoch_candidates.sort(key=lambda x: x[1])
 
                 for s, size, nested, sig_norm_a in epoch_candidates:
@@ -529,19 +553,21 @@ def main():
                     if not np.any(sig_norm_a):
                         continue
 
-                    # 1. Controllo ortogonalità sul Pool A
+                    # 1. Verifico l'ortogonalità su Pool A rispetto all'archivio già aggiornato
+                    #    (due candidati simili nella stessa epoca non possono entrare entrambi)
                     if fast_similarity(sig_norm_a, archive_a, n_accepted) > args.sim_thr:
                         rej_a += 1
                         continue
 
-                    # 2. Controllo ortogonalità sul Pool B (Hold-Out indipendente nel Master)
+                    # 2. Verifico l'ortogonalità anche su Pool B (Hold-Out) per confermare che
+                    #    la bassa correlazione non sia un artefatto delle tracce di evoluzione
                     sig_b = signature(nested, vals_val, valid_val)
                     sig_norm_b = normalize_signature(sig_b)
                     if not np.any(sig_norm_b) or fast_similarity(sig_norm_b, archive_b, n_accepted) > args.sim_thr:
                         rej_b += 1
                         continue
 
-                    # 3. Inserimento diretto negli archivi pre-allocati (zero vstack)
+                    # 3. Inserimento diretto negli slot pre-allocati (zero riallocazioni)
                     archive_a[n_accepted] = sig_norm_a
                     archive_b[n_accepted] = sig_norm_b
                     n_accepted += 1
@@ -556,7 +582,7 @@ def main():
                 # -----------------------------------------------------------------
                 populations = apply_migration(populations, epoch)
 
-                # Gestione stallo
+                # Aggiorno il contatore di stallo per capire quando lo spazio si satura
                 if newly_added > 0:
                     stall_epochs = 0
                 else:
@@ -571,12 +597,12 @@ def main():
                       f"Tempo epoca: {t_epoch:.1f}s | Tot: {elapsed:.0f}s",
                       flush=True)
 
-                # Checkpoint intermedio su disco ogni 10 epoche
+                # Salvo su disco ogni 10 epoche così un eventuale timeout Slurm non perde il lavoro
                 if epoch % 10 == 0 or n_accepted >= args.n_formulas:
                     with open(checkpoint_file, "w") as fp:
                         json.dump(accepted_formulas, fp, indent=2)
 
-                # Condizioni di arresto
+                # Condizioni di arresto: target raggiunto oppure spazio semantico saturo
                 if n_accepted >= args.n_formulas:
                     print(f"\n🎯 Obiettivo raggiunto: {n_accepted} formule ortogonali trovate!")
                     break
@@ -584,7 +610,8 @@ def main():
                     print(f"\n⚠️ Arresto per saturazione spazio: nessuna formula ortogonale trovata per {stall_epochs} epoche consecutive.")
                     break
     finally:
-        # Chiusura e deallocazione garantita della SharedMemory anche su interrupt/errore
+        # Garantisco chiusura e unlink della SharedMemory anche in caso di eccezione o Ctrl-C,
+        # evitando di lasciare segmenti orfani in /dev/shm sui nodi del cluster
         del archive_a
         if shm is not None:
             try:
@@ -596,7 +623,7 @@ def main():
             except FileNotFoundError:
                 pass
 
-    # Libera la RAM dell'archivio B prima del campionamento finale delle tracce
+    # Libero la RAM di archive_b prima di allocare i batch del campionamento finale
     del archive_b
 
     # -------------------------------------------------------------------------

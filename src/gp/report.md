@@ -15,7 +15,7 @@ To solve this, as my project for the Master's course **Optimization for AI**, I 
 1. **Phase 1 (Single-Population GP - `gp_ltlf.py`)**: An archive-based Genetic Programming framework driven by a composite scalarized fitness function penalizing archive similarity, satisfaction skewness, and tree bloat. While effective at small scales (1,000 formulas with 100% unique signatures), this approach hit a severe *scaling wall* at ~16,000 formulas due to genetic diversity collapse, single-threaded archive bottlenecks, and multi-objective whitening.
 2. **Phase 2 (Coarse-Grained Island Model - `gp_island.py`)**: A parallel evolutionary architecture distributing 8 independent sub-populations across 8 CPU processes on the Demetra HPC cluster. To resolve multi-objective whitening without weight collapse, I designed 4 specialized functional niches (Safety, Liveness, Step Dynamics, Rare Triggers) connected through a bipartite ring migration topology with asymmetric bridges to prevent inter-island dominance. To scale orthogonality checks to 50,000 formulas without evolutionary overfitting, I engineered a zero-copy POSIX `SharedMemory` `float32` BLAS archive alongside a **Dual-Pool Semantic Evaluation** protocol (1,024-trace evolution pool decoupled from a 2,048-trace hold-out validation pool).
 
-On Demetra HPC (Slurm Job `132790`), this Island Model evolved the target **50,000 mutually orthogonal formulas** in 1,086 epochs (**200,000 verified examples** across `train`/`val`/`test`/`ood`), reducing nearest-neighbor similarity from 85.4% (`randltl`) to **19.2%**, completely eliminating redundant semantic signatures, discovering complex temporal properties (mean AST depth 12.76 vs. 5.37), and guaranteeing zero formula leakage across dataset splits.
+On Demetra HPC, this Island Model evolved the target **50,000 mutually orthogonal formulas** in 1,086 epochs (**200,000 verified examples** across `train`/`val`/`test`/`ood`), reducing nearest-neighbor similarity from 85.4% (`randltl`) to **19.2%**, completely eliminating redundant semantic signatures, discovering complex temporal properties (mean AST depth 12.76 vs. 5.37), and guaranteeing zero formula leakage across dataset splits.
 
 ---
 
@@ -23,7 +23,7 @@ On Demetra HPC (Slurm Job `132790`), this Island Model evolved the target **50,0
 
 ### 1.1 Context: LTLfBERT and Conformance Checking as Representation Learning
 
-Linear Temporal Logic over finite traces (LTLf) is the de-facto standard specification language for expressing properties of reactive, discrete-event, and business process systems over finite time horizons. In formal verification, the fundamental task is **conformance checking**: given an LTLf formula $\phi$ and a sequence of propositional states $\sigma = \langle s_0, s_1, \dots, s_{L-1} \rangle$, determine whether the trace satisfies the formula ($\sigma \models \phi$).
+Linear Temporal Logic over finite traces (LTLf) is the de-facto standard specification language for expressing properties of reactive, discrete-event, and business process systems over finite time horizons. In formal verification, the fundamental task is **conformance checking**: given an LTLf formula $\phi$ and a sequence of propositional states $\sigma = \langle s_0, s_1, \dots, s_{L-1} \rangle$, determine whether the trace satisfies the formula ( $\sigma \models \phi$).
 
 In my Bachelor's thesis, I developed **LTLfBERT**, a siamese dual-encoder Transformer architecture based on CodeBERT that learns distributed vector representations $z^\phi = f_\theta(\phi)$ and $z^\sigma = g_\psi(\sigma)$ aligned in a joint latent space. The model is pre-trained via the symmetric **NT-Xent** (Normalized Temperature-scaled Cross-Entropy) contrastive loss over mini-batches of $N$ valid pairs $\{(\phi_i, \sigma_i)\}_{i=1}^N$ where $\sigma_i \models \phi_i$:
 
@@ -67,18 +67,18 @@ To measure semantic identity without falling into the exponential cost of Büchi
 
 ### 2.2 Formal Definitions of Evaluation Metrics
 
-To avoid penalizing dense or sparse formulas asymmetrically (as Jaccard similarity does), semantic similarity between two formulas $\phi_a$ and $\phi_b$ is measured via **absolute phi correlation** ($|\phi|$) over their binary signatures:
+To avoid penalizing dense or sparse formulas asymmetrically (as Jaccard similarity does), semantic similarity between two formulas $\phi_a$ and $\phi_b$ is measured via **absolute phi correlation** ( $|\phi|$) over their binary signatures:
 
 $$\text{sim}(\phi_a, \phi_b) = \left| \frac{T \sum_{t=1}^T S_a[t] S_b[t] - \left(\sum_{t=1}^T S_a[t]\right)\left(\sum_{t=1}^T S_b[t]\right)}{\sqrt{n_a (T - n_a)\, n_b (T - n_b)}} \right| \in [0, 1]$$
 
-where $n_a = \sum_t S_a[t]$ and $n_b = \sum_t S_b[t]$. Equivalently, on mean-centered, $L_2$-normalized signatures $\tilde{S} = (S - \bar{S}) / \|S - \bar{S}\|_2$, this equals $|\tilde{S}_a^\top \tilde{S}_b|$; constant/degenerate vectors ($n \in \{0, T\}$) or exact complements ($S_a = \neg S_b$) are assigned $\text{sim} = 1.0$. Thus $|\phi| = 0$ denotes statistical independence (orthogonality), while $|\phi| = 1$ denotes empirical equivalence or exact logical negation.
+where $n_a = \sum_t S_a[t]$ and $n_b = \sum_t S_b[t]$. Equivalently, on mean-centered, $L_2$-normalized signatures $\tilde{S} = (S - \bar{S}) / \|S - \bar{S}\|_2$, this equals $|\tilde{S}_a^\top \tilde{S}_b|$; constant/degenerate vectors ( $n \in \{0, T\}$) or exact complements ( $S_a = \neg S_b$) are assigned $\text{sim} = 1.0$. Thus $|\phi| = 0$ denotes statistical independence (orthogonality), while $|\phi| = 1$ denotes empirical equivalence or exact logical negation.
 
 | Metric | Mathematical Formulation | Optimization Objective / Purpose |
 | :--- | :--- | :--- |
 | **Unique Signatures** | $\{S(\phi) : \phi \in \Phi_{\text{sample}}\}$ | **Maximize**: Measures effective semantic diversity. If 2,000 formulas produce 1,421 signatures, ~29% are redundant duplicates. |
 | **Pairwise Similarity** | $\text{sim}(\phi_a, \phi_b) = \phi(S(\phi_a), S(\phi_b))$ | **Minimize**: Semantic dependence between pairs. We track $\text{mean}$, 95th percentile ( $\text{p95}$), and maximum ( $\text{max}$). |
 | **Frac. Pairs $\text{sim} > 0.9$** | $\frac{1}{\binom{M}{2}} \sum_{a < b} \mathbb{I}(\text{sim}(\phi_a, \phi_b) > 0.9)$ | **Minimize (Target: 0.0)**: Fraction of near-identical or negated pairs in the dataset. |
-| **Nearest-Neighbor Sim.** | $\text{nn\_sim}(\phi) = \max_{\psi \in \Phi \setminus \{\phi\}} \text{sim}(\phi, \psi)$ | **Minimize**: Quantifies clustering. High average NN similarity means formulas form tight, redundant clusters in semantic space. |
+| **Nearest-Neighbor Sim.** | $\text{nn_sim}(\phi) = \max_{\psi \in \Phi \setminus \{\phi\}} \text{sim}(\phi, \psi)$ | **Minimize**: Quantifies clustering. High average NN similarity means formulas form tight, redundant clusters in semantic space. |
 | **Satisfaction Balance** | $\mu_{\text{sat}} = \mathbb{E}[\text{mean}(S(\phi))], \quad \sigma_{\text{sat}}$ | **Target $\mu \approx 0.50$, moderate $\sigma$**: Ensures formulas are balanced and non-trivial (neither tautologies $\mu=1$ nor contradictions $\mu=0$). |
 | **Cross Equivalence** | $\frac{1}{\Phi_B} \sum_{\phi \in \Phi_B} \mathbb{I}(\max_{\psi \in \Phi_A} \text{sim}(\phi, \psi) > 0.95)$ | **Minimize**: Fraction of evolved formulas that already existed in the baseline dataset. Measures true novelty. |
 | **Operator Entropy** | $H(\mathcal{O}) = -\sum_{op} p(op) \log_2 p(op)$ | **Balance**: Ensures structural variety across temporal and propositional connectives. |
@@ -125,7 +125,7 @@ For a candidate individual $\text{ind}$ with signature $S(\text{ind}) \in \{0, 1
    If the archive is empty, $\text{sim} = 0$.
 
 2. **Satisfaction Skewness Penalty**:
-   To prevent the genetic search from cheating by generating tautologies ($S \equiv \mathbf{1}$) or contradictions ($S \equiv \mathbf{0}$), I implemented an asymmetric piecewise linear penalty based on the satisfaction rate $r = \frac{1}{T} \sum_{t=1}^T S(\text{ind})_t$:
+   To prevent the genetic search from cheating by generating tautologies ( $S \equiv \mathbf{1}$) or contradictions ( $S \equiv \mathbf{0}$), I implemented an asymmetric piecewise linear penalty based on the satisfaction rate $r = \frac{1}{T} \sum_{t=1}^T S(\text{ind})_t$:
    $$\text{pen}_{\text{sat}}(r) = \begin{cases} 3.0 \cdot (r_{\text{lo}} - r) & \text{if } r < r_{\text{lo}} \\ 3.0 \cdot (r - r_{\text{hi}}) & \text{if } r > r_{\text{hi}} \\ 0 & \text{if } r_{\text{lo}} \le r \le r_{\text{hi}} \end{cases}$$
    where $r_{\text{lo}} = 0.15$ and $r_{\text{hi}} = 0.85$.
 

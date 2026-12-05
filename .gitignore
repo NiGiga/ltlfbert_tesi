@@ -26,3 +26,7 @@ slurm/*.sh
 *.out
 *.slurm
 *.sh
+
+# Presentazione e script del corso
+src/gp/presentation.html
+src/gp/script.md
