@@ -30,3 +30,4 @@ slurm/*.sh
 # Presentazione e script del corso
 src/gp/presentation.html
 src/gp/script.md
+src/gp/script.pdf
